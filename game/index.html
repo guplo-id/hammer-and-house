@@ -1,0 +1,597 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hammer &amp; House — 4 Ends, 32 Stones, 12 Feats</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#071522}
+  #game{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:crosshair}
+  #status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Hammer and House curling: aim with the mouse, hold to charge power, release to throw, hold space or mouse to sweep"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+"use strict";
+// HAMMER & HOUSE — a complete curling match: 4 ends, 8 stones an end,
+// hammer advantage, guards, draws, take-outs, sweeping and a skip who
+// talks back. Written fresh for the make.fun Best Curling Game bounty.
+const cv=document.getElementById('game'),ctx=cv.getContext('2d');
+const W=1280,H=720;
+let scale=1,ox=0,oy=0;
+function resize(){cv.width=innerWidth*devicePixelRatio;cv.height=innerHeight*devicePixelRatio;
+  scale=Math.min(cv.width/W,cv.height/H);ox=(cv.width-W*scale)/2;oy=(cv.height-H*scale)/2;}
+addEventListener('resize',resize);resize();
+
+// ---------- seeded rng (shots + AI flavour) ----------
+const q=new URLSearchParams(location.search);
+let seed=parseInt(q.get('seed')||'7',10)||7;
+function rnd(){seed=(seed*1103515245+12345)&0x7fffffff;return seed/0x7fffffff;}
+function rr(a,b){return a+rnd()*(b-a);}
+
+// ---------- sheet geometry ----------
+const SX=430,SX2=850,CX=640,HY=152,HACKY=622,HOGY=292,BACKY=58,TOPY=26,BOTY=694;
+const SR=17;                       // stone radius
+const HOUSE_R=112;
+const TEAM=[{name:'YOU',short:'RED',main:'#e33b4e',dark:'#8f1626',lite:'#ff8b96',handle:'#ffd9de'},
+            {name:'SKIP ADA',short:'BLUE',main:'#2f7fe0',dark:'#144a8a',lite:'#8fc2ff',handle:'#dcefff'}];
+
+// ---------- match state ----------
+const FEATS=['First stone in the house','Draw to the button','Guard the house','Take-out!','Double take-out',
+ 'Freeze on a stone','Steal an end','Blank an end','Score 3 in an end','Last-stone hero','Sweep it home','Clean sheet end'];
+let G=null;
+function newMatch(diff){
+  G={screen:'play',diff:diff||1,end:1,scores:[0,0],endScores:[[],[]],hammer:0,turn:1,
+     thrown:[0,0],stones:[],moving:null,phase:'aim',power:0,charging:false,chargeDir:1,
+     aimX:CX,spin:1,call:0,sweeping:false,brush:[],particles:[],popups:[],shake:0,
+     feats:new Set(),comment:'Ada gives you the hammer first. Make it count.',aiTimer:0,
+     endMsg:'',matchOver:false,muted:false,time:0,lastHit:0,shotTouched:false,sweptThisShot:0,
+     bestDist:1e9,streak:0};
+  startEnd();
+}
+function startEnd(){
+  G.stones=[];G.thrown=[0,0];G.moving=null;G.phase='aim';G.power=0;G.brush=[];
+  G.turn=1-G.hammer;               // non-hammer throws first, hammer last
+  if(G.turn===1){G.phase='aiWait';G.aiTimer=1.4;}
+  G.comment='End '+G.end+' — '+(G.hammer===0?'you hold':'Ada holds')+' the hammer.';
+}
+function stonesLeft(t){return 4-G.thrown[t];}
+function liveStones(){return G.stones.filter(s=>!s.out);}
+function distToButton(s){return Math.hypot(s.x-CX,s.y-HY);}
+function counting(){
+  const inHouse=liveStones().filter(s=>distToButton(s)<=HOUSE_R+SR)
+    .sort((a,b)=>distToButton(a)-distToButton(b));
+  if(!inHouse.length)return{team:-1,count:0,best:null};
+  const t=inHouse[0].team;let n=0;
+  for(const s of inHouse){if(s.team===t)n++;else break;}
+  return{team:t,count:n,best:inHouse[0]};
+}
+
+// ---------- audio: tiny synth, no assets ----------
+let AC=null;
+function audio(){if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)();}catch(e){}}return AC;}
+function tone(f,d,type,g,slide){if(G&&G.muted)return;const a=audio();if(!a)return;
+  const o=a.createOscillator(),gn=a.createGain();o.type=type||'sine';o.frequency.value=f;
+  if(slide)o.frequency.exponentialRampToValueAtTime(slide,a.currentTime+d);
+  gn.gain.setValueAtTime(g||0.08,a.currentTime);gn.gain.exponentialRampToValueAtTime(0.0001,a.currentTime+d);
+  o.connect(gn).connect(a.destination);o.start();o.stop(a.currentTime+d);}
+function noiseBurst(d,g,fc){if(G&&G.muted)return;const a=audio();if(!a)return;
+  const len=a.sampleRate*d,buf=a.createBuffer(1,len,a.sampleRate),ch=buf.getChannelData(0);
+  for(let i=0;i<len;i++)ch[i]=(Math.random()*2-1)*(1-i/len);
+  const src=a.createBufferSource();src.buffer=buf;
+  const f=a.createBiquadFilter();f.type='bandpass';f.frequency.value=fc||1800;
+  const gn=a.createGain();gn.gain.value=g||0.12;
+  src.connect(f).connect(gn).connect(a.destination);src.start();}
+const sfx={
+  release(){noiseBurst(0.35,0.10,900);},
+  clack(v){tone(190+Math.min(300,v),0.09,'triangle',0.16,90);noiseBurst(0.05,0.10,3200);},
+  sweep(){noiseBurst(0.16,0.05,2600);},
+  good(){[523,659,784].forEach((f,i)=>setTimeout(()=>tone(f,0.22,'sine',0.09),i*90));},
+  bad(){tone(220,0.35,'sawtooth',0.05,140);},
+  cheer(){[392,523,659,784,1046].forEach((f,i)=>setTimeout(()=>tone(f,0.3,'triangle',0.10),i*110));}
+};
+
+// ---------- throwing & physics ----------
+const CALLS=[{name:'DRAW',hint:'stop in the house',lo:42,hi:54},
+             {name:'GUARD',hint:'park in front',lo:31,hi:39},
+             {name:'TAKE-OUT',hint:'blast them out',lo:72,hi:96}];
+function throwStone(team,aimX,power,spin){
+  const dx=(aimX-CX)/420;                       // aim offset -> launch angle
+  const speed=300+power*4.9;                    // power 0..100 -> 300..790 px/s
+  const s={x:CX,y:HACKY,vx:dx*speed*0.55,vy:-speed,team:team,spin:spin,angle:rr(0,6.28),
+           out:false,trail:[],id:G.stones.length};
+  G.stones.push(s);G.thrown[team]++;G.moving=s;G.phase='slide';
+  G.shotTouched=false;G.sweptThisShot=0;G.brush=[];
+  sfx.release();
+  return s;
+}
+function stepPhysics(dt){
+  const fric=G.sweeping?235:300;
+  let anyMoving=false;
+  for(const s of G.stones){
+    if(s.out)continue;
+    const sp=Math.hypot(s.vx,s.vy);
+    if(sp>0.01){
+      anyMoving=true;
+      // curl: lateral bend grows as the stone slows; sweeping straightens it
+      const curl=s.spin*30*Math.max(0,1-sp/850)*(G.sweeping&&s===G.moving?0.35:1);
+      s.vx+=curl*dt;
+      const ns=Math.max(0,sp-fric*dt*(s===G.moving?1:1.25));
+      s.vx*=ns/sp;s.vy*=ns/sp;
+      s.x+=s.vx*dt;s.y+=s.vy*dt;s.angle+=s.spin*dt*1.4*(sp/300);
+      if(s===G.moving&&sp>60){s.trail.push({x:s.x,y:s.y,a:0.5});if(s.trail.length>90)s.trail.shift();}
+      if(Math.random()<0.35)spawnIce(s.x+rr(-12,12),s.y+SR*0.7,1);
+    }
+    if(s.x<SX-SR*0.4||s.x>SX2+SR*0.4||s.y<TOPY-6||s.y>BOTY+10){
+      if(!s.out){s.out=true;popup(s.x,Math.max(70,s.y),'OUT!',TEAM[s.team].lite);}
+    }
+  }
+  // elastic collisions, equal mass
+  const live=liveStones();
+  for(let i=0;i<live.length;i++)for(let j=i+1;j<live.length;j++){
+    const a=live[i],b=live[j],dx=b.x-a.x,dy=b.y-a.y,d=Math.hypot(dx,dy);
+    if(d>0&&d<SR*2){
+      const nx=dx/d,ny=dy/d,overlap=(SR*2-d)/2;
+      a.x-=nx*overlap;a.y-=ny*overlap;b.x+=nx*overlap;b.y+=ny*overlap;
+      const rvx=b.vx-a.vx,rvy=b.vy-a.vy,rel=rvx*nx+rvy*ny;
+      if(rel<0){
+        const imp=-rel*0.94;
+        a.vx-=imp*nx;a.vy-=imp*ny;b.vx+=imp*nx;b.vy+=imp*ny;
+        if(a===G.moving||b===G.moving)G.shotTouched=true;
+        const hit=Math.abs(rel);
+        if(hit>40){sfx.clack(hit);G.shake=Math.min(7,hit/55);burst((a.x+b.x)/2,(a.y+b.y)/2,10,'#ffffff');}
+        if(hit>300)popup((a.x+b.x)/2,(a.y+b.y)/2-26,'CRACK!','#ffe27a');
+      }
+    }
+  }
+  return anyMoving;
+}
+function settleShot(){
+  const s=G.moving;G.moving=null;G.sweeping=false;
+  // hog-line rule: your own stone stopping short is removed
+  if(s&&!s.out&&!G.shotTouched&&s.y>HOGY){s.out=true;popup(s.x,s.y-30,'HOGGED!','#ffb3ba');sfx.bad();
+    G.comment='Hogged it — too light, stone removed.';}
+  judgeFeats(s);
+  const total=G.thrown[0]+G.thrown[1];
+  if(total>=8){endOfEnd();return;}
+  G.turn=1-G.turn;G.power=0;G.phase='aim';
+  if(G.turn===1){G.phase='aiWait';G.aiTimer=1.15;}
+  else G.comment=pickComment();
+}
+function judgeFeats(s){
+  if(!s)return;
+  const c=counting();
+  const mine=liveStones().filter(x=>x.team===0);
+  if(s.team===0){
+    if(!s.out&&distToButton(s)<=HOUSE_R+SR)feat(0);
+    if(!s.out&&distToButton(s)<=26){feat(1);popup(s.x,s.y-34,'ON THE BUTTON!','#ffe27a');}
+    if(!s.out&&s.y>HOGY-120&&s.y<HOGY&&Math.abs(s.x-CX)<90)feat(2);
+    if(G.shotTouched&&c.team===0)feat(3);
+    if(G.sweptThisShot>1.6&&!s.out&&distToButton(s)<=HOUSE_R+SR)feat(10);
+    const near=mine.filter(x=>x!==s&&Math.hypot(x.x-s.x,x.y-s.y)<SR*2+7);
+    if(!s.out&&near.length)feat(5);
+    if(G.thrown[0]===4&&c.team===0&&c.count>=2)feat(9);
+  }
+}
+function feat(i){if(!G.feats.has(i)){G.feats.add(i);popup(215,612,'FEAT: '+FEATS[i],'#9fe8b1');sfx.good();}}
+function pickComment(){
+  const c=counting();
+  if(c.team===0)return 'You are counting '+c.count+'. Protect it or add another?';
+  if(c.team===1)return 'Ada counts '+c.count+'. Time for a take-out, skip?';
+  return 'House is empty. Draw one in and own the button.';
+}
+function endOfEnd(){
+  const c=counting();
+  G.endScores[0].push(c.team===0?c.count:0);
+  G.endScores[1].push(c.team===1?c.count:0);
+  if(c.team>=0){G.scores[c.team]+=c.count;G.hammer=1-c.team;}
+  else{G.hammer=1-G.hammer;feat(7);}
+  if(c.team===0){feat(6);if(c.count>=3)feat(8);sfx.cheer();}
+  if(c.team===0&&liveStones().every(s=>s.team===0||distToButton(s)>HOUSE_R+SR))feat(11);
+  G.endMsg=c.team<0?'BLANK END — hammer swaps':
+    TEAM[c.team].name+' SCORES '+c.count+(c.count>1?'!':'');
+  G.comment=G.endMsg+'.';
+  G.phase='endSummary';G.aiTimer=2.6;
+  if(G.end>=4){G.matchOver=true;}
+}
+function nextEnd(){
+  if(G.matchOver){G.screen='over';sfx.cheer();return;}
+  G.end++;startEnd();
+}
+
+// ---------- AI skip Ada ----------
+function aiThrow(){
+  const err=[26,15,7][G.diff];                 // Club / Pro / Olympian
+  const c=counting();
+  let aimX=CX+rr(-err,err),power=48+rr(-4,4),spin=rnd()<0.5?-1:1,plan='draw';
+  const myBest=liveStones().filter(s=>s.team===1).sort((a,b)=>distToButton(a)-distToButton(b))[0];
+  if(c.team===0&&c.best&&G.thrown[1]>=1&&rnd()<0.78){
+    plan='takeout';aimX=c.best.x+rr(-err,err)*0.7;power=82+rr(-5,6);
+    spin=c.best.x>CX?-1:1;
+  }else if(myBest&&distToButton(myBest)<70&&rnd()<0.55){
+    plan='guard';aimX=myBest.x+rr(-err,err);power=31+rr(-3,3);
+  }else if(c.team===1&&c.count>=2){plan='guard';power=30+rr(-3,3);}
+  G.comment='Ada calls a '+plan.toUpperCase()+'…';
+  throwStone(1,aimX,power,spin);
+  G.aiSweepPlan=plan==='draw';
+}
+
+// ---------- particles & popups ----------
+function spawnIce(x,y,n){for(let i=0;i<n;i++)G.particles.push({x:x,y:y,vx:rr(-24,24),vy:rr(-8,38),l:rr(0.3,0.8),r:rr(1,2.6),c:'#eaf6ff'});}
+function burst(x,y,n,c){for(let i=0;i<n;i++){const a=rr(0,6.28),v=rr(30,150);
+  G.particles.push({x:x,y:y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,l:rr(0.25,0.7),r:rr(1.5,3.4),c:c});}}
+function popup(x,y,text,c){G.popups.push({x:x,y:y,text:text,c:c||'#fff',l:1.7});}
+
+// ---------- pebbled ice, pre-rendered once ----------
+const ice=document.createElement('canvas');ice.width=W;ice.height=H;
+(function paintIce(){
+  const g=ice.getContext('2d');
+  const grad=g.createLinearGradient(0,0,0,H);
+  grad.addColorStop(0,'#0a2c44');grad.addColorStop(0.5,'#0d3a5c');grad.addColorStop(1,'#082238');
+  g.fillStyle=grad;g.fillRect(0,0,W,H);
+  // arena boards + crowd glow
+  for(let i=0;i<900;i++){g.fillStyle='hsla('+rr(190,230)+',70%,'+rr(35,75)+'%,0.20)';
+    g.beginPath();g.arc(rr(0,W),rr(0,26),rr(1.5,3.4),0,6.29);g.fill();}
+  // sheet
+  const sg=g.createLinearGradient(SX,0,SX2,0);
+  sg.addColorStop(0,'#cfe9f7');sg.addColorStop(0.5,'#f2fbff');sg.addColorStop(1,'#c6e2f2');
+  g.fillStyle=sg;roundRect(g,SX-14,TOPY-8,(SX2-SX)+28,BOTY-TOPY+16,18);g.fill();
+  g.strokeStyle='#7fb6d9';g.lineWidth=3;roundRect(g,SX-14,TOPY-8,(SX2-SX)+28,BOTY-TOPY+16,18);g.stroke();
+  // pebble texture
+  for(let i=0;i<5200;i++){g.fillStyle='rgba(120,175,215,'+rr(0.05,0.20)+')';
+    g.fillRect(rr(SX-8,SX2+8),rr(TOPY,BOTY),1.6,1.6);}
+  for(let i=0;i<260;i++){g.fillStyle='rgba(255,255,255,'+rr(0.25,0.6)+')';
+    g.fillRect(rr(SX,SX2),rr(TOPY,BOTY),1.3,1.3);}
+  // centre + tee lines
+  g.strokeStyle='rgba(40,110,170,0.45)';g.lineWidth=2;
+  g.beginPath();g.moveTo(CX,TOPY);g.lineTo(CX,BOTY);g.stroke();
+  g.beginPath();g.moveTo(SX,HY);g.lineTo(SX2,HY);g.stroke();
+  // hog + back lines
+  g.fillStyle='rgba(227,59,78,0.85)';g.fillRect(SX,HOGY-4,SX2-SX,8);
+  g.fillStyle='rgba(40,110,170,0.8)';g.fillRect(SX,BACKY-3,SX2-SX,6);
+  g.fillStyle='#b03a48';g.font='700 13px system-ui';g.textAlign='left';
+  g.fillText('HOG LINE',SX+8,HOGY-12);
+  g.fillStyle='#2c6ea8';g.fillText('BACK LINE',SX+8,BACKY-10);
+  // house rings
+  const rings=[[HOUSE_R,'#2f7fe0'],[74,'#ffffff'],[40,'#e33b4e'],[15,'#ffffff']];
+  for(const [r,c] of rings){g.fillStyle=c;g.beginPath();g.arc(CX,HY,r,0,6.29);g.fill();
+    g.strokeStyle='rgba(20,70,120,0.35)';g.lineWidth=2;g.stroke();}
+  g.fillStyle='#144a8a';g.beginPath();g.arc(CX,HY,4,0,6.29);g.fill();
+  // hack
+  g.fillStyle='#274b66';roundRect(g,CX-46,HACKY+16,92,16,6);g.fill();
+  g.fillStyle='#9fd0ee';roundRect(g,CX-40,HACKY+20,34,8,4);g.fill();roundRect(g,CX+6,HACKY+20,34,8,4);g.fill();
+  // side banners
+  banner(g,880,120,'HAMMER','#e33b4e');banner(g,880,300,'& HOUSE','#2f7fe0');banner(g,880,480,'EST. 2026','#f2b33d');
+  function banner(g,x,y,text,c){g.save();g.translate(x,y);g.rotate(Math.PI/2);
+    g.fillStyle=c;roundRect(g,-86,-24,172,48,10);g.fill();
+    g.fillStyle='#fff';g.font='900 26px system-ui';g.textAlign='center';g.fillText(text,0,9);g.restore();}
+})();
+function roundRect(g,x,y,w,h,r){g.beginPath();g.moveTo(x+r,y);g.arcTo(x+w,y,x+w,y+h,r);
+  g.arcTo(x+w,y+h,x,y+h,r);g.arcTo(x,y+h,x,y,r);g.arcTo(x,y,x+w,y,r);g.closePath();}
+
+function drawStone(s){
+  // trail
+  for(const t of s.trail){ctx.fillStyle='rgba(140,200,240,'+(t.a*0.35)+')';
+    ctx.beginPath();ctx.arc(t.x,t.y,SR*0.72,0,6.29);ctx.fill();}
+  const T=TEAM[s.team];
+  ctx.fillStyle='rgba(10,40,70,0.35)';ctx.beginPath();
+  ctx.ellipse(s.x+4,s.y+7,SR,SR*0.82,0,0,6.29);ctx.fill();
+  const g=ctx.createRadialGradient(s.x-6,s.y-7,3,s.x,s.y,SR+2);
+  g.addColorStop(0,'#ffffff');g.addColorStop(0.45,'#cfd8de');g.addColorStop(0.8,'#8d9aa4');g.addColorStop(1,'#5d6a73');
+  ctx.fillStyle=g;ctx.beginPath();ctx.arc(s.x,s.y,SR,0,6.29);ctx.fill();
+  ctx.strokeStyle='rgba(30,50,70,0.55)';ctx.lineWidth=1.6;ctx.stroke();
+  // coloured running band + glossy handle, rotated by spin
+  ctx.strokeStyle=T.main;ctx.lineWidth=5;ctx.beginPath();ctx.arc(s.x,s.y,SR-4.5,0,6.29);ctx.stroke();
+  ctx.save();ctx.translate(s.x,s.y);ctx.rotate(s.angle);
+  const hg=ctx.createLinearGradient(-11,0,11,0);
+  hg.addColorStop(0,T.dark);hg.addColorStop(0.5,T.lite);hg.addColorStop(1,T.dark);
+  ctx.fillStyle=hg;roundRect(ctx,-12,-5.5,24,11,5.5);ctx.fill();
+  ctx.strokeStyle='rgba(0,0,0,0.35)';ctx.lineWidth=1.2;ctx.stroke();
+  ctx.fillStyle='rgba(255,255,255,0.75)';roundRect(ctx,-9,-4,12,3,1.5);ctx.fill();
+  ctx.restore();
+  ctx.fillStyle='rgba(255,255,255,0.85)';ctx.beginPath();
+  ctx.ellipse(s.x-6,s.y-8,5,3,-0.6,0,6.29);ctx.fill();
+}
+function drawBrush(){
+  if(!G.moving||!G.sweeping)return;
+  const s=G.moving,bx=s.x+Math.sin(G.time*26)*16,by=s.y-SR-16;
+  G.brush.push({x:bx,y:by,l:0.85});if(G.brush.length>46)G.brush.shift();
+  for(const b of G.brush){ctx.strokeStyle='rgba(255,170,30,'+(b.l*0.85)+')';ctx.lineWidth=13;
+    ctx.beginPath();ctx.moveTo(b.x-15,b.y);ctx.lineTo(b.x+15,b.y);ctx.stroke();}
+  ctx.strokeStyle='#8a5a2b';ctx.lineWidth=5;ctx.beginPath();
+  ctx.moveTo(bx,by);ctx.lineTo(bx+34,by-58);ctx.stroke();
+  ctx.fillStyle='#f2b33d';roundRect(ctx,bx-21,by-6,42,12,5);ctx.fill();
+  ctx.strokeStyle='#c78a1d';ctx.lineWidth=2;
+  for(let i=-18;i<=18;i+=6){ctx.beginPath();ctx.moveTo(bx+i,by+5);ctx.lineTo(bx+i-3,by+13);ctx.stroke();}
+  if(Math.random()<0.5)spawnIce(bx+rr(-18,18),by+8,2);
+}
+function drawAim(){
+  if(G.phase!=='aim')return;
+  const call=CALLS[G.call];
+  // predicted curl path (dotted)
+  ctx.fillStyle='rgba(20,90,150,0.75)';
+  let x=CX,y=HACKY,vx=(G.aimX-CX)/420*(300+Math.max(G.power,call.lo)*4.9)*0.55,
+      vy=-(300+Math.max(G.power,call.lo)*4.9);
+  for(let i=0;i<46;i++){const dt=0.09,sp=Math.hypot(vx,vy);if(sp<30)break;
+    vx+=G.spin*30*Math.max(0,1-sp/850)*dt;
+    const ns=Math.max(0,sp-300*dt);vx*=ns/sp;vy*=ns/sp;x+=vx*dt;y+=vy*dt;
+    if(i%2===0){ctx.beginPath();ctx.arc(x,y,3.2,0,6.29);ctx.fill();}}
+  ctx.strokeStyle='#e33b4e';ctx.lineWidth=3;ctx.beginPath();ctx.arc(x,y,SR,0,6.29);ctx.stroke();
+  // ghost stone at hack
+  drawStone({x:CX,y:HACKY,team:0,spin:G.spin,angle:G.spin*0.7,trail:[]});
+  ctx.fillStyle='#123c5c';ctx.font='800 17px system-ui';ctx.textAlign='center';
+  ctx.fillText(G.charging?'RELEASE TO THROW!':'HOLD mouse / SPACE to charge — move mouse to aim',CX,BOTY-8);
+}
+function panel(x,y,w,h){ctx.fillStyle='rgba(8,34,56,0.88)';roundRect(ctx,x,y,w,h,14);ctx.fill();
+  ctx.strokeStyle='rgba(140,200,240,0.45)';ctx.lineWidth=1.6;ctx.stroke();}
+function drawHUD(){
+  panel(24,24,378,672);
+  ctx.textAlign='left';ctx.fillStyle='#ffe27a';ctx.font='900 34px system-ui';
+  ctx.fillText('HAMMER & HOUSE',44,66);
+  ctx.fillStyle='#bfe3f7';ctx.font='700 15px system-ui';
+  ctx.fillText('4 ends · 32 stones · 12 feats',44,90);
+  // scoreboard
+  ctx.fillStyle='#0d3a5c';roundRect(ctx,44,106,338,118,10);ctx.fill();
+  ctx.font='800 14px system-ui';ctx.fillStyle='#8fc2ff';
+  ctx.fillText('END',150,128);for(let e=0;e<4;e++)ctx.fillText(String(e+1),196+e*42,128);
+  ctx.fillText('TOT',196+4*42,128);
+  for(let t=0;t<2;t++){const y=158+t*42;
+    ctx.fillStyle=TEAM[t].main;ctx.beginPath();ctx.arc(62,y-6,11,0,6.29);ctx.fill();
+    ctx.fillStyle='#fff';ctx.font='900 19px system-ui';ctx.fillText(t===0?'YOU':'ADA',82,y);
+    ctx.font='800 19px system-ui';
+    for(let e=0;e<4;e++){const v=G.endScores[t][e];
+      ctx.fillStyle=v===undefined?'#5d84a3':'#fff';
+      ctx.fillText(v===undefined?'–':String(v),196+e*42,y);}
+    ctx.fillStyle='#ffe27a';ctx.font='900 24px system-ui';ctx.fillText(String(G.scores[t]),196+4*42,y);
+    if(G.hammer===t){ctx.font='20px system-ui';ctx.fillText('🔨',150,y);}
+  }
+  ctx.fillStyle='#fff';ctx.font='900 21px system-ui';
+  ctx.fillText('END '+Math.min(G.end,4)+' / 4',44,258);
+  ctx.font='700 16px system-ui';ctx.fillStyle=G.turn===0?'#ff8b96':'#8fc2ff';
+  ctx.fillText(G.phase==='endSummary'?G.endMsg:(G.turn===0?'▶ YOUR STONE':'▶ ADA THROWS'),190,258);
+  // stones remaining pips
+  for(let t=0;t<2;t++){ctx.fillStyle='#bfe3f7';ctx.font='700 13px system-ui';
+    ctx.fillText(TEAM[t].short,44,288+t*26);
+    for(let i=0;i<4;i++){const x=104+i*30,y=282+t*26;
+      ctx.globalAlpha=i<stonesLeft(t)?1:0.22;
+      ctx.fillStyle=TEAM[t].main;ctx.beginPath();ctx.arc(x,y,10,0,6.29);ctx.fill();
+      ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(x-3,y-3,3,0,6.29);ctx.fill();ctx.globalAlpha=1;}}
+  const c=counting();
+  ctx.fillStyle='#ffe27a';ctx.font='800 16px system-ui';
+  ctx.fillText(c.team<0?'Counting: nobody yet':'Counting: '+TEAM[c.team].name+' × '+c.count,44,352);
+  // shot call + power + spin
+  const call=CALLS[G.call];
+  ctx.fillStyle='#fff';ctx.font='900 17px system-ui';
+  ctx.fillText('SHOT CALL [1/2/3]: '+call.name,44,388);
+  ctx.fillStyle='#bfe3f7';ctx.font='600 14px system-ui';ctx.fillText(call.hint,44,408);
+  ctx.fillStyle='#0d3a5c';roundRect(ctx,44,420,338,26,8);ctx.fill();
+  ctx.fillStyle='rgba(159,232,177,0.55)';
+  ctx.fillRect(44+338*call.lo/100,420,338*(call.hi-call.lo)/100,26);
+  const pg=ctx.createLinearGradient(44,0,382,0);
+  pg.addColorStop(0,'#57d977');pg.addColorStop(0.6,'#f2b33d');pg.addColorStop(1,'#e33b4e');
+  ctx.fillStyle=pg;roundRect(ctx,44,420,338*G.power/100,26,8);ctx.fill();
+  ctx.fillStyle='#fff';ctx.font='900 16px system-ui';ctx.fillText('POWER '+Math.round(G.power),52,439);
+  ctx.font='800 16px system-ui';ctx.fillStyle='#bfe3f7';
+  ctx.fillText('SPIN [A/D]: '+(G.spin<0?'◀ curls left':G.spin>0?'curls right ▶':'straight'),44,472);
+  ctx.fillText(G.phase==='slide'?(G.sweeping?'🧹 SWEEPING! straighter + farther':'Hold SPACE / mouse to SWEEP!'):'',44,496);
+  // feats
+  ctx.fillStyle='#ffe27a';ctx.font='900 16px system-ui';
+  ctx.fillText('FEATS '+G.feats.size+' / 12',44,528);
+  ctx.font='600 13.5px system-ui';
+  FEATS.slice(0,6).forEach((f,i)=>{const done=G.feats.has(i);
+    ctx.fillStyle=done?'#9fe8b1':'#7fa8c4';
+    ctx.fillText((done?'☑ ':'☐ ')+f,44,550+i*19);});
+  ctx.fillStyle='#dff2ff';ctx.font='italic 600 15px system-ui';
+  wrapText('“'+G.comment+'”',44,676,338,19);
+  // right rail: controls card
+  panel(928,24,328,300);
+  ctx.fillStyle='#ffe27a';ctx.font='900 20px system-ui';ctx.fillText('HOW TO PLAY',950,58);
+  ctx.fillStyle='#dff2ff';ctx.font='600 15.5px system-ui';
+  ['🖱 Move mouse — aim the curl path','✊ Hold mouse/SPACE — charge power','🚀 Release — throw the stone','🧹 Hold while sliding — SWEEP!','A / D — spin left / right','1 / 2 / 3 — Draw · Guard · Take-out','← → — fine aim    M — mute','R — restart match',
+   '','Closest stone scores. Every stone','of yours nearer than Ada’s best','adds a point. Last stone = hammer.']
+   .forEach((l,i)=>ctx.fillText(l,950,88+i*21));
+  panel(928,344,328,150);
+  ctx.fillStyle='#ffe27a';ctx.font='900 18px system-ui';ctx.fillText('SKIP ADA SAYS',950,374);
+  ctx.fillStyle='#dff2ff';ctx.font='italic 600 16px system-ui';
+  wrapText('“'+adaLine()+'”',950,402,284,21);
+  panel(928,514,328,182);
+  ctx.fillStyle='#ffe27a';ctx.font='900 18px system-ui';ctx.fillText('NEXT TARGET',950,544);
+  ctx.fillStyle='#dff2ff';ctx.font='600 15.5px system-ui';
+  const next=FEATS.find((f,i)=>!G.feats.has(i))||'All feats done — legend!';
+  wrapText('Feat: '+next,950,572,284,20);
+  wrapText(G.scores[0]>G.scores[1]?'Defend the lead. Blank ends are your friend.':
+           G.scores[0]<G.scores[1]?'Chase the steal — take-outs and freezes.':
+           'Level match. The hammer decides it.',950,624,284,20);
+}
+function adaLine(){
+  const c=counting();
+  if(G.matchOver)return G.scores[0]>G.scores[1]?'Well played, skip. Rematch?':'The house is mine today.';
+  if(c.team===0&&c.count>=2)return 'Two counting? Not for long, darling.';
+  if(c.team===1)return 'That blue stone is not moving. Try me.';
+  if(G.end>=4)return 'Last end. No pressure… much.';
+  return 'Nice ice today. Shame about your draw weight.';
+}
+function wrapText(text,x,y,maxW,lh){
+  const words=text.split(' ');let line='',yy=y;
+  for(const w of words){const test=line?line+' '+w:w;
+    if(ctx.measureText(test).width>maxW&&line){ctx.fillText(line,x,yy);line=w;yy+=lh;}
+    else line=test;}
+  if(line)ctx.fillText(line,x,yy);
+}
+function drawTitle(){
+  ctx.drawImage(ice,0,0);
+  // staged stones on the house
+  const demo=[[CX-30,HY+18,0],[CX+38,HY-26,1],[CX+6,HY+44,0],[CX-64,HY-40,1],[CX+86,HY+52,0],[CX-8,HY-6,1]];
+  demo.forEach((d,i)=>drawStone({x:d[0],y:d[1],team:d[2],spin:1,angle:i*1.1,trail:[]}));
+  ctx.fillStyle='rgba(5,24,40,0.72)';ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#ffe27a';ctx.font='900 92px system-ui';
+  ctx.fillText('HAMMER & HOUSE',CX,190);
+  ctx.fillStyle='#fff';ctx.font='800 30px system-ui';
+  ctx.fillText('4 ENDS · 32 STONES · 12 FEATS · ONE SKIP WHO TALKS BACK',CX,238);
+  ctx.fillStyle='#bfe3f7';ctx.font='600 21px system-ui';
+  ctx.fillText('Aim the curl. Charge the throw. Sweep it home. Steal the end.',CX,282);
+  const labels=['▶  CLUB — learn the ice','▶  PRO — Ada means it','▶  OLYMPIAN — good luck'];
+  labels.forEach((l,i)=>{const y=340+i*74;
+    ctx.fillStyle=i===1?'#e33b4e':'rgba(13,58,92,0.95)';
+    roundRect(ctx,CX-230,y,460,58,14);ctx.fill();
+    ctx.strokeStyle='#8fc2ff';ctx.lineWidth=2;ctx.stroke();
+    ctx.fillStyle='#fff';ctx.font='900 24px system-ui';ctx.fillText(l,CX,y+38);});
+  ctx.fillStyle='#dff2ff';ctx.font='600 17px system-ui';
+  ctx.fillText('Click a difficulty, or press 1 / 2 / 3 · Mouse aim · Hold to charge · Sweep with SPACE',CX,596);
+  drawStone({x:CX-430,y:150,team:0,spin:1,angle:0.6,trail:[]});
+  drawStone({x:CX+430,y:150,team:1,spin:-1,angle:-0.6,trail:[]});
+}
+function drawOver(){
+  drawScene();
+  ctx.fillStyle='rgba(5,24,40,0.78)';ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  const win=G.scores[0]>G.scores[1],draw=G.scores[0]===G.scores[1];
+  ctx.font='900 84px system-ui';ctx.fillStyle=win?'#9fe8b1':draw?'#ffe27a':'#ff8b96';
+  ctx.fillText(win?'🏆 YOU WIN!':draw?'🤝 HONOURS EVEN':'ADA TAKES IT',CX,240);
+  ctx.fillStyle='#fff';ctx.font='900 44px system-ui';
+  ctx.fillText('YOU '+G.scores[0]+' — '+G.scores[1]+' ADA',CX,310);
+  ctx.font='700 23px system-ui';ctx.fillStyle='#bfe3f7';
+  ctx.fillText('Feats earned: '+G.feats.size+' / 12',CX,362);
+  ctx.fillText('“'+adaLine()+'”',CX,404);
+  ctx.fillStyle='#e33b4e';roundRect(ctx,CX-190,452,380,62,14);ctx.fill();
+  ctx.fillStyle='#fff';ctx.font='900 26px system-ui';ctx.fillText('▶  REMATCH (R)',CX,492);
+}
+function drawScene(){
+  ctx.save();
+  if(G.shake>0.2){ctx.translate(rr(-G.shake,G.shake),rr(-G.shake,G.shake));G.shake*=0.86;}
+  ctx.drawImage(ice,0,0);
+  // counting highlight
+  const c=counting();
+  if(c.best){ctx.strokeStyle='rgba(255,226,122,0.9)';ctx.lineWidth=3;
+    ctx.setLineDash([7,6]);ctx.beginPath();ctx.arc(c.best.x,c.best.y,SR+7,G.time*2,G.time*2+6.29);ctx.stroke();
+    ctx.setLineDash([]);}
+  for(const s of G.stones)if(!s.out)drawStone(s);
+  drawBrush();
+  drawAim();
+  for(const p of G.particles){ctx.globalAlpha=Math.min(1,p.l*2);ctx.fillStyle=p.c;
+    ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,6.29);ctx.fill();ctx.globalAlpha=1;}
+  ctx.textAlign='center';
+  for(const p of G.popups){ctx.globalAlpha=Math.min(1,p.l);ctx.fillStyle=p.c;
+    ctx.font='900 24px system-ui';ctx.strokeStyle='rgba(5,24,40,0.8)';ctx.lineWidth=4;
+    ctx.strokeText(p.text,p.x,p.y);ctx.fillText(p.text,p.x,p.y);ctx.globalAlpha=1;}
+  if(G.phase==='endSummary'){ctx.fillStyle='rgba(5,24,40,0.55)';
+    roundRect(ctx,CX-300,318,600,84,16);ctx.fill();
+    ctx.fillStyle='#ffe27a';ctx.font='900 40px system-ui';ctx.fillText(G.endMsg,CX,372);}
+  ctx.restore();
+  drawHUD();
+}
+
+// ---------- input ----------
+function toGame(e){const r=cv.getBoundingClientRect();
+  return{x:((e.clientX-r.left)*devicePixelRatio-ox)/scale,
+         y:((e.clientY-r.top)*devicePixelRatio-oy)/scale};}
+let mouseDown=false,spaceDown=false;
+cv.addEventListener('mousemove',e=>{const p=toGame(e);if(G&&G.screen==='play')G.aimX=Math.max(SX+30,Math.min(SX2-30,p.x));});
+cv.addEventListener('mousedown',e=>{audio();mouseDown=true;const p=toGame(e);
+  if(!G||G.screen==='title'){const i=Math.floor((p.y-340)/74);
+    if(p.x>CX-230&&p.x<CX+230&&i>=0&&i<3&&(p.y-340)%74<58)newMatch(i);return;}
+  if(G.screen==='over'){if(p.y>452&&p.y<514&&Math.abs(p.x-CX)<190)newMatch(G.diff);return;}
+  if(G.phase==='aim'&&G.turn===0){G.charging=true;G.power=0;G.chargeDir=1;}
+});
+addEventListener('mouseup',()=>{mouseDown=false;
+  if(G&&G.screen==='play'&&G.charging){G.charging=false;
+    throwStone(0,G.aimX,Math.max(8,G.power),G.spin);}});
+addEventListener('keydown',e=>{
+  if(e.repeat)return;audio();
+  const k=e.key.toLowerCase();
+  if(!G||G.screen==='title'){if(k>='1'&&k<='3')newMatch(+k-1);return;}
+  if(k==='m'){G.muted=!G.muted;return;}
+  if(k==='r'){newMatch(G.diff);return;}
+  if(G.screen!=='play')return;
+  if(k==='a')G.spin=-1; if(k==='d')G.spin=1; if(k==='s')G.spin=0;
+  if(k>='1'&&k<='3')G.call=+k-1;
+  if(k==='arrowleft')G.aimX=Math.max(SX+30,G.aimX-14);
+  if(k==='arrowright')G.aimX=Math.min(SX2-30,G.aimX+14);
+  if(k===' '){spaceDown=true;e.preventDefault();
+    if(G.phase==='aim'&&G.turn===0&&!G.charging){G.charging=true;G.power=0;G.chargeDir=1;}}
+});
+addEventListener('keyup',e=>{if(e.key===' '){spaceDown=false;
+  if(G&&G.screen==='play'&&G.charging){G.charging=false;
+    throwStone(0,G.aimX,Math.max(8,G.power),G.spin);}}});
+
+// ---------- main loop ----------
+let lastT=performance.now();
+function frame(now){
+  const dt=Math.min(0.033,(now-lastT)/1000);lastT=now;
+  ctx.setTransform(1,0,0,1,0,0);ctx.fillStyle='#071522';ctx.fillRect(0,0,cv.width,cv.height);
+  ctx.setTransform(scale,0,0,scale,ox,oy);
+  if(!G){drawTitle();requestAnimationFrame(frame);return;}
+  G.time+=dt;
+  if(G.screen==='play'){
+    if(G.charging){G.power+=G.chargeDir*dt*62;
+      if(G.power>=100){G.power=100;G.chargeDir=-1;}
+      if(G.power<=0){G.power=0;G.chargeDir=1;}}
+    if(G.phase==='aiWait'){G.aiTimer-=dt;if(G.aiTimer<=0)aiThrow();}
+    if(G.phase==='endSummary'){G.aiTimer-=dt;if(G.aiTimer<=0)nextEnd();}
+    if(G.phase==='slide'){
+      const humanSweep=G.turn===0&&(mouseDown||spaceDown);
+      const aiSweep=G.turn===1&&G.aiSweepPlan&&G.moving&&G.moving.y>HY+130&&
+        Math.hypot(G.moving.vx,G.moving.vy)<330;
+      const was=G.sweeping;G.sweeping=!!(humanSweep||aiSweep);
+      if(G.sweeping){G.sweptThisShot+=dt;if(!was||Math.random()<0.12)sfx.sweep();}
+      const moving=stepPhysics(dt);
+      const slow=G.moving&&Math.hypot(G.moving.vx,G.moving.vy)<7;
+      if(!moving||(slow&&liveStones().every(s=>Math.hypot(s.vx,s.vy)<9))){
+        for(const s of G.stones){s.vx=0;s.vy=0;}
+        settleShot();
+      }
+    }
+    for(const p of G.particles){p.x+=p.vx*dt;p.y+=p.vy*dt;p.l-=dt;}
+    G.particles=G.particles.filter(p=>p.l>0);
+    for(const p of G.popups){p.y-=34*dt;p.l-=dt;}
+    G.popups=G.popups.filter(p=>p.l>0);
+    for(const b of G.brush)b.l-=dt*1.4;
+    G.brush=G.brush.filter(b=>b.l>0);
+    drawScene();
+  }else if(G.screen==='over'){drawOver();}
+  requestAnimationFrame(frame);
+}
+
+// ---------- staged screenshot states (real game code, real states) ----------
+function stageShot(name){
+  newMatch(1);
+  if(name==='start'){G=null;return;}
+  // mid-match: end 2, stones in the house, a guard, feats ticked
+  G.end=2;G.scores=[2,1];G.endScores=[[2],[1]];G.hammer=1;G.turn=0;
+  G.thrown=[2,3];G.feats=new Set([0,1,2,3,10]);
+  const put=(x,y,t,a)=>G.stones.push({x:x,y:y,vx:0,vy:0,team:t,spin:1,angle:a,out:false,trail:[],id:G.stones.length});
+  put(CX-24,HY+16,0,0.7);put(CX+42,HY-30,1,-0.5);put(CX+10,HY+42,0,1.9);
+  put(CX-78,HY-52,1,2.6);put(CX-96,HOGY-38,0,0.2);
+  G.comment='You are counting 2. Protect it or add another?';
+  if(name==='play'){
+    // a red stone mid-slide with brush trail + sweeping
+    const s={x:CX+16,y:430,vx:26,vy:-330,team:0,spin:1,angle:1.2,out:false,trail:[],id:9};
+    for(let i=0;i<26;i++)s.trail.push({x:CX+16-i*0.7,y:430+i*7,a:0.5-i*0.014});
+    G.stones.push(s);G.moving=s;G.phase='slide';G.sweeping=true;G.turn=0;G.thrown=[3,3];
+    for(let i=0;i<34;i++)G.brush.push({x:CX+16+Math.sin(i*0.85)*22,y:430-40+i*3.4,l:1.0-i*0.012});
+    popup(CX+120,392,'SWEEP! HARDER!','#ffe27a');
+    G.comment='Sweep it home — straighter and farther!';
+  }
+  if(name==='end'){
+    G.end=4;G.scores=[5,3];G.endScores=[[2,0,3],[1,2,0]];G.hammer=0;
+    G.endMsg='YOU SCORE 2!';G.phase='endSummary';G.feats=new Set([0,1,2,3,5,6,8,10]);
+    popup(CX,300,'LAST-STONE HERO!','#ffe27a');
+  }
+}
+const shot=q.get('shot');
+if(shot)stageShot(shot);
+// attract mode: ?auto=1 plays a full demo match by itself
+const AUTO=q.get('auto')==='1';
+if(AUTO&&!shot)newMatch(1);
+setInterval(()=>{if(AUTO&&G&&G.screen==='play'&&G.phase==='aim'&&G.turn===0){
+  const c=counting();
+  if(c.team===1&&c.best&&rnd()<0.7)throwStone(0,c.best.x+rr(-10,10),82+rr(-4,5),c.best.x>CX?-1:1);
+  else throwStone(0,CX+rr(-36,36),47+rr(-4,4),rnd()<0.5?-1:1);
+}},900);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
